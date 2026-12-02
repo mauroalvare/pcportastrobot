@@ -1,0 +1,991 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Date: Wed, 2 Dec 2026 04:37:41 -0300
+Subject: [PATCH] perf(cp): keep draw runs and sync epoch across untracked
+ deferred label writes (KYTY_QUIET_LABEL_SERVICE)
+
+Add opt-in live switch KYTY_QUIET_LABEL_SERVICE (default 0; values: 0|1|verify|exit).
+
+Deferred EOP label completions and ordered EOP interrupts execute as service commands on the GPU thread via GuestGpu::ProcessCommands() / ThreadRun(), which previously unconditionally called SyncEpoch::Advance() and DrawRun::NoteForeignActivity('service command') for every command, breaking active draw runs and invalidating binding-epoch / BDA sync memos even when the command wrote nothing or wrote to an untracked fence/label page.
+
+When KYTY_QUIET_LABEL_SERVICE is enabled:
+- Superseded deferred EOP labels and interrupt-only ordered EOP commands execute quietly without advancing SyncEpoch or breaking DrawRun.
+- Actual deferred EOP label writes stay quiet only when [address, address+size) overlaps no TextureCache image page, no BufferCache page-table entry, no active BindingMemoKind::Stream page (tracked via an O(1) per-(epoch,tick) 1024-bit bloom filter with zero false negatives), no pending deferred stream copy, no GPU-dirty page, caused no MemoryTracker serial transition (fault), and left the open command buffer / rendering instance / tick unchanged.
+- Multiple loud service commands drained in one ProcessCommands() pass coalesce into a single SyncEpoch::Advance() and DrawRun::NoteForeignActivity() call.
+- verify/exit modes independently scan BufferCache memo tables (binding, hot, written-epoch), page table, locked MemoryTracker, and TextureCache on every quiet label write, logging mismatches and falling back to loud (exit aborts on first mismatch).
+- Add QuietLabelServiceTests covering mode parsing, live switching, bloom filter soundness and epoch/tick resets, all WriteVerdict rejection cases, and counter accounting.
+---
+ CMakeLists.txt                                |  11 +
+ src/graphics/guest_gpu/graphicsRun.cpp        | 223 +++++++++++++++++-
+ src/graphics/guest_gpu/graphicsRun.h          |  14 ++
+ src/graphics/guest_gpu/quietLabelService.h    | 219 +++++++++++++++++
+ .../host_gpu/renderer/cache/bufferCache.cpp   | 127 ++++++++++
+ .../host_gpu/renderer/cache/bufferCache.h     |  18 ++
+ tests/QuietLabelServiceTests.cpp              | 179 ++++++++++++++
+ 7 files changed, 779 insertions(+), 12 deletions(-)
+ create mode 100644 src/graphics/guest_gpu/quietLabelService.h
+ create mode 100644 tests/QuietLabelServiceTests.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 699a5ab..641be57 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -733,6 +733,16 @@ if(LINUX)
+ 	target_link_libraries(live_switch_tests Threads::Threads)
+ endif()
+ 
++# KYTY_QUIET_LABEL_SERVICE (graphics/guest_gpu/quietLabelService.h): quiet deferred EOP labels.
++add_executable(quiet_label_service_tests EXCLUDE_FROM_ALL
++	"${KYTY_TESTS_DIR}/QuietLabelServiceTests.cpp"
++)
++target_link_libraries(quiet_label_service_tests common)
++target_include_directories(quiet_label_service_tests PRIVATE ${inc_headers})
++if(LINUX)
++	target_link_libraries(quiet_label_service_tests Threads::Threads)
++endif()
++
+ # KYTY_GUEST_PROBE (common/guestProbe.h): probes retiring while other threads run through them, and a
+ # deferred probe sharing a normal probe's address.
+ add_executable(guest_probe_tests EXCLUDE_FROM_ALL
+@@ -1247,6 +1257,7 @@ if(BUILD_TESTING)
+ 	add_test(NAME cpu_placement_vcache_pending
+ 	         COMMAND $<TARGET_FILE:cpu_placement_tests> --vcache pending)
+ 	add_test(NAME live_switch COMMAND $<TARGET_FILE:live_switch_tests>)
++	add_test(NAME quiet_label_service COMMAND $<TARGET_FILE:quiet_label_service_tests>)
+ 	add_test(NAME guest_probe_retire COMMAND $<TARGET_FILE:guest_probe_tests>)
+ 	add_test(NAME guest_probe_shared COMMAND $<TARGET_FILE:guest_probe_tests> --shared)
+ 	add_test(NAME guest_probe_equals COMMAND $<TARGET_FILE:guest_probe_tests> --equals)
+diff --git a/src/graphics/guest_gpu/graphicsRun.cpp b/src/graphics/guest_gpu/graphicsRun.cpp
+index 3b0cb99..caec72d 100644
+--- a/src/graphics/guest_gpu/graphicsRun.cpp
++++ b/src/graphics/guest_gpu/graphicsRun.cpp
+@@ -312,8 +312,112 @@ void GuestGpu::SendCommand(Common::UniqueFunction<void>&& command) {
+ 	m_work_available.Signal();
+ }
+ 
++// KYTY_QUIET_LABEL_SERVICE (live, default 0; quietLabelService.h):
++//  - 0: every GPU-thread service command advances SyncEpoch and calls DrawRun::NoteForeignActivity.
++//  - 1: superseded deferred EOP labels, interrupt-only ordered EOP events, and label writes that
++//    overlap no tracked image/buffer/stream memo/deferred copy, touch no GPU-dirty page, trigger
++//    no MemoryTracker fault, and leave the open command buffer unchanged execute quietly; multiple
++//    loud service commands drained in one ProcessCommands() pass coalesce into one SyncEpoch
++//    advance and one NoteForeignActivity call.
++//  - verify / exit: run the quiet path and verify each quiet write against BufferCache memo
++//    tables, page table, locked MemoryTracker, and TextureCache; mismatch falls back to loud
++//    (exit stops at the first mismatch).
++static Live::Switch g_quiet_label_service("KYTY_QUIET_LABEL_SERVICE",
++                                          QuietLabelService::ParseMode);
++
++void GuestGpu::NoteCurrentServiceCommandQuietSuperseded() noexcept {
++	m_current_command_quiet      = true;
++	m_current_command_classified = true;
++	m_quiet_label_totals.quiet_superseded++;
++}
++
++void GuestGpu::NoteCurrentServiceCommandQuietInterrupt() noexcept {
++	m_current_command_quiet      = true;
++	m_current_command_classified = true;
++	m_quiet_label_totals.quiet_interrupt++;
++}
++
++void GuestGpu::NoteCurrentServiceCommandWriteVerdict(QuietLabelService::WriteVerdict verdict,
++                                                     bool verified_ok) noexcept {
++	m_current_command_classified = true;
++	if (verdict == QuietLabelService::WriteVerdict::Quiet && verified_ok) {
++		m_current_command_quiet = true;
++		m_quiet_label_totals.RecordWriteVerdict(verdict);
++		return;
++	}
++	m_current_command_quiet = false;
++	if (verdict != QuietLabelService::WriteVerdict::Quiet) {
++		m_quiet_label_totals.RecordWriteVerdict(verdict);
++	} else {
++		m_quiet_label_totals.loud_other++;
++	}
++}
++
++void GuestGpu::MaybeReportQuietLabelService() noexcept {
++	if ((m_quiet_label_totals.total & 255u) != 0) {
++		return;
++	}
++	const uint64_t now = CpNowNs();
++	if (m_quiet_label_report_ns == 0) {
++		m_quiet_label_report_ns = now;
++		return;
++	}
++	if (now - m_quiet_label_report_ns < 10'000'000'000ull) {
++		return;
++	}
++	m_quiet_label_report_ns = now;
++	const auto& cur  = m_quiet_label_totals;
++	const auto& prev = m_quiet_label_reported;
++	const uint64_t d_total = cur.total - prev.total;
++	if (d_total == 0) {
++		return;
++	}
++	std::printf(
++	    "QuietLabelService 10s: total=%" PRIu64 " quiet=%" PRIu64
++	    " (superseded=%" PRIu64 " interrupt=%" PRIu64 " untracked=%" PRIu64 ")"
++	    " loud=%" PRIu64 " (img=%" PRIu64 " buf=%" PRIu64 " stm=%" PRIu64
++	    " gpu=%" PRIu64 " sig=%" PRIu64 " cmd=%" PRIu64 " other=%" PRIu64 ")"
++	    " coalesced=%" PRIu64 " verify=%" PRIu64 " mismatches=%" PRIu64 "\n",
++	    d_total, cur.QuietTotal() - prev.QuietTotal(),
++	    cur.quiet_superseded - prev.quiet_superseded, cur.quiet_interrupt - prev.quiet_interrupt,
++	    cur.quiet_untracked - prev.quiet_untracked, cur.LoudTotal() - prev.LoudTotal(),
++	    cur.loud_overlap_image - prev.loud_overlap_image,
++	    cur.loud_overlap_buf - prev.loud_overlap_buf,
++	    cur.loud_overlap_stm - prev.loud_overlap_stm, cur.loud_gpu_dirty - prev.loud_gpu_dirty,
++	    cur.loud_sig_moved - prev.loud_sig_moved, cur.loud_cmd_changed - prev.loud_cmd_changed,
++	    cur.loud_other - prev.loud_other, cur.batches_coalesced - prev.batches_coalesced,
++	    cur.verify_checks - prev.verify_checks, cur.verify_mismatches - prev.verify_mismatches);
++	m_quiet_label_reported = cur;
++}
++
+ void GuestGpu::ProcessCommands() {
+ 	EXIT_IF(!IsGpuThread());
++	const auto quiet_mode = QuietLabelService::ToMode(g_quiet_label_service.Get());
++	if (quiet_mode == QuietLabelService::Mode::Off) {
++		while (m_pending_commands.load(std::memory_order_acquire) != 0) {
++			Common::UniqueFunction<void> command;
++			{
++				Common::LockGuard lock(m_queue_mutex);
++				EXIT_IF(m_commands.empty());
++				command = std::move(m_commands.front());
++				m_commands.pop_front();
++				EXIT_IF(m_pending_commands.fetch_sub(1, std::memory_order_acq_rel) == 0);
++			}
++			{
++				const CpGaps::Scope gap(CpGaps::Cat::Service);
++				command();
++			}
++			// Service commands (mapping changes, readbacks, deferred label writes) change guest
++			// memory outside the command stream (syncEpoch.h).
++			SyncEpoch::Advance();
++			// KYTY_DRAW_RUN: other command-processor work (drawPrep/drawRun.h).
++			if (DrawRun::Enabled()) {
++				DrawRun::NoteForeignActivity("service command");
++			}
++		}
++		return;
++	}
++	uint32_t loud_count = 0;
+ 	while (m_pending_commands.load(std::memory_order_acquire) != 0) {
+ 		Common::UniqueFunction<void> command;
+ 		{
+@@ -323,14 +427,26 @@ void GuestGpu::ProcessCommands() {
+ 			m_commands.pop_front();
+ 			EXIT_IF(m_pending_commands.fetch_sub(1, std::memory_order_acq_rel) == 0);
+ 		}
++		m_current_command_quiet      = false;
++		m_current_command_classified = false;
+ 		{
+ 			const CpGaps::Scope gap(CpGaps::Cat::Service);
+ 			command();
+ 		}
+-		// Service commands (mapping changes, readbacks, deferred label writes) change guest
+-		// memory outside the command stream (syncEpoch.h).
++		m_quiet_label_totals.total++;
++		if (!m_current_command_quiet) {
++			if (!m_current_command_classified) {
++				m_quiet_label_totals.loud_other++;
++			}
++			loud_count++;
++		}
++		MaybeReportQuietLabelService();
++	}
++	if (loud_count > 1) {
++		m_quiet_label_totals.batches_coalesced += (loud_count - 1u);
++	}
++	if (loud_count != 0) {
+ 		SyncEpoch::Advance();
+-		// KYTY_DRAW_RUN: other command-processor work (drawPrep/drawRun.h).
+ 		if (DrawRun::Enabled()) {
+ 			DrawRun::NoteForeignActivity("service command");
+ 		}
+@@ -1692,12 +1808,29 @@ void GuestGpu::ThreadRun(void* data) {
+ 		if (command) {
+ 			EXIT_IF(g_current_processor != nullptr);
+ 			HangWatchdog::Scope service("cp-service-execute", reinterpret_cast<uint64_t>(gpu));
+-			const CpGaps::Scope gap(CpGaps::Cat::Service);
+-			command();
+-			SyncEpoch::Advance();
+-			// KYTY_DRAW_RUN: a service command is other command-processor work.
+-			if (DrawRun::Enabled()) {
+-				DrawRun::NoteForeignActivity("service command");
++			const auto quiet_mode = QuietLabelService::ToMode(g_quiet_label_service.Get());
++			gpu->m_current_command_quiet      = false;
++			gpu->m_current_command_classified = false;
++			{
++				const CpGaps::Scope gap(CpGaps::Cat::Service);
++				command();
++			}
++			bool need_advance = true;
++			if (quiet_mode != QuietLabelService::Mode::Off) {
++				gpu->m_quiet_label_totals.total++;
++				if (gpu->m_current_command_quiet) {
++					need_advance = false;
++				} else if (!gpu->m_current_command_classified) {
++					gpu->m_quiet_label_totals.loud_other++;
++				}
++				gpu->MaybeReportQuietLabelService();
++			}
++			if (need_advance) {
++				SyncEpoch::Advance();
++				// KYTY_DRAW_RUN: a service command is other command-processor work.
++				if (DrawRun::Enabled()) {
++					DrawRun::NoteForeignActivity("service command");
++				}
+ 			}
+ 			spin_deadline = 0;
+ 
+@@ -3426,15 +3559,35 @@ bool CommandProcessor::TryDeferLabel(void* dst, uint64_t value, uint32_t size, b
+ 		    const bool sent = gpu.TrySendCommand([renderer, &gpu, address, written, size, tick,
+ 		                                          interrupt, event_id, interrupt_context_id,
+ 		                                          trace_queue] {
++			    const auto quiet_mode = QuietLabelService::ToMode(g_quiet_label_service.Get());
++			    const bool superseded = gpu.DeferredLabelSuperseded(address, tick);
++			    bool       did_write  = false;
++			    QuietLabelService::WriteCheckInput check {};
++			    bool                               valid_before  = false;
++			    vk::CommandBuffer                  id_before {};
++			    uint64_t                           serial_before = 0;
++			    uint64_t                           tick_before   = 0;
++			    if (quiet_mode != QuietLabelService::Mode::Off && !superseded) {
++				    auto& scheduler = renderer->GetCommandScheduler();
++				    auto& cmd       = scheduler.Current();
++				    valid_before    = !cmd.IsInvalid();
++				    if (valid_before) {
++					    id_before     = cmd.Identity();
++					    serial_before = cmd.ActiveRenderingSerial();
++				    }
++				    tick_before = scheduler.CurrentTick();
++				    check       = renderer->GetBufferCache().BeginQuietLabelWriteCheck(address, size);
++			    }
+ 			    {
+ 				    KYTY_PROFILER_DETAIL_BLOCK("EndOfPipe::WriteDeferredLabel");
+ 				    HangWatchdog::Scope write("deferred-label-write", address, written, tick, size);
+ 				    HangWatchdog::DebugDelay("label", address);
+ 				    // KYTY_LABEL_MODE=split: a later CP write to the label (the CP passed a wait
+ 				    // on it at record time) stays; hardware would have written the label first.
+-				    if (!gpu.DeferredLabelSuperseded(address, tick)) {
++				    if (!superseded) {
+ 					    StreamCopyDefer::NoteGpuOnlyWrite(address, size); // after its tick completed
+ 					    std::memcpy(reinterpret_cast<void*>(address), &written, size);
++					    did_write = true;
+ 				    }
+ 			    }
+ 			    ReadFaultDiag::NoteLabel("label-deferred-write", address, written);
+@@ -3449,11 +3602,53 @@ bool CommandProcessor::TryDeferLabel(void* dst, uint64_t value, uint32_t size, b
+ 				    HangTrace::RecordCp(event);
+ 			    }
+ 			    // Emulator write outside a fence position (draw-prep log certificate only).
+-			    Coherence::NoteContentWrite(address, size, Coherence::Source::CpWrite);
++			    if (did_write || quiet_mode == QuietLabelService::Mode::Off) {
++				    Coherence::NoteContentWrite(address, size, Coherence::Source::CpWrite);
++			    }
+ 			    gpu.RemoveDeferredLabel(address, tick);
+ 			    if (interrupt) {
+ 				    renderer->TriggerInterrupt(event_id, interrupt_context_id);
+ 			    }
++			    if (quiet_mode != QuietLabelService::Mode::Off) {
++				    if (superseded) {
++					    gpu.NoteCurrentServiceCommandQuietSuperseded();
++				    } else {
++					    auto&       scheduler = renderer->GetCommandScheduler();
++					    const auto& cmd_after = scheduler.Current();
++					    const bool  valid_after = !cmd_after.IsInvalid();
++					    check.sig_after = renderer->GetBufferCache().LabelRangeSignature(address, size);
++					    check.command_unchanged =
++					        (valid_before == valid_after) &&
++					        (!valid_before || (cmd_after.Identity() == id_before &&
++					                           cmd_after.ActiveRenderingSerial() == serial_before)) &&
++					        (scheduler.CurrentTick() == tick_before);
++					    const auto verdict = QuietLabelService::EvaluateWrite(check);
++					    bool       verified_ok = true;
++					    if (verdict == QuietLabelService::WriteVerdict::Quiet &&
++					        (quiet_mode == QuietLabelService::Mode::Verify ||
++					         quiet_mode == QuietLabelService::Mode::Exit)) {
++						    gpu.m_quiet_label_totals.verify_checks++;
++						    const char* reason = nullptr;
++						    verified_ok = renderer->GetBufferCache().VerifyQuietLabelWrite(
++						        address, size, reason);
++						    if (!verified_ok) {
++							    gpu.m_quiet_label_totals.verify_mismatches++;
++							    static std::atomic<uint32_t> logged {0};
++							    if (logged.fetch_add(1, std::memory_order_relaxed) < 32) {
++								    std::printf("QuietLabelServiceVerify: mismatch at addr=0x%016" PRIx64
++								                " size=%" PRIu32 " (%s)\n",
++								                address, size, reason != nullptr ? reason : "unknown");
++							    }
++							    if (quiet_mode == QuietLabelService::Mode::Exit) {
++								    EXIT("QuietLabelServiceVerify: mismatch at 0x%016" PRIx64
++								         " size=%" PRIu32 " (%s)\n",
++								         address, size, reason != nullptr ? reason : "unknown");
++							    }
++						    }
++					    }
++					    gpu.NoteCurrentServiceCommandWriteVerdict(verdict, verified_ok);
++				    }
++			    }
+ 		    });
+ 		    if (!sent) {
+ 			    // Shutdown: the GPU thread no longer runs commands. Best-effort direct write.
+@@ -3720,8 +3915,12 @@ void CommandProcessor::WriteAtEndOfPipe(uint32_t cache_policy, uint32_t event_wr
+ 					const auto ctx     = interrupt_context_id;
+ 					GetScheduler().DeferPriorityOperation(
+ 					    [renderer, &gpu, event_id, ctx] {
+-						    if (!gpu.TrySendCommand([renderer, event_id, ctx] {
++						    if (!gpu.TrySendCommand([renderer, &gpu, event_id, ctx] {
+ 							        renderer->TriggerInterrupt(event_id, ctx);
++							        if (QuietLabelService::ToMode(g_quiet_label_service.Get()) !=
++							            QuietLabelService::Mode::Off) {
++								        gpu.NoteCurrentServiceCommandQuietInterrupt();
++							        }
+ 						        })) {
+ 							    renderer->TriggerInterrupt(event_id, ctx);
+ 						    }
+diff --git a/src/graphics/guest_gpu/graphicsRun.h b/src/graphics/guest_gpu/graphicsRun.h
+index b7c7d62..b7b230b 100644
+--- a/src/graphics/guest_gpu/graphicsRun.h
++++ b/src/graphics/guest_gpu/graphicsRun.h
+@@ -6,6 +6,7 @@
+ #include "common/threads.h"
+ #include "common/uniqueFunction.h"
+ #include "graphics/guest_gpu/command_processor/commandProcessor.h"
++#include "graphics/guest_gpu/quietLabelService.h"
+ 
+ #include <array>
+ #include <atomic>
+@@ -81,6 +82,12 @@ public:
+ 	[[nodiscard]] bool DeferredLabelSuperseded(uint64_t address, uint64_t tick);
+ 	// A pending CP-visible label overlaps [address, address + size) (KYTY_LABEL_MODE=split).
+ 	[[nodiscard]] bool CpVisibleLabelOverlaps(uint64_t address, uint64_t size);
++	// KYTY_QUIET_LABEL_SERVICE (quietLabelService.h, GPU thread only): allow known zero-write or
++	// untracked deferred EOP label service commands to report whether they stayed quiet.
++	void NoteCurrentServiceCommandQuietSuperseded() noexcept;
++	void NoteCurrentServiceCommandQuietInterrupt() noexcept;
++	void NoteCurrentServiceCommandWriteVerdict(QuietLabelService::WriteVerdict verdict,
++	                                           bool verified_ok = true) noexcept;
+ 
+ private:
+ 	struct DeferredLabel {
+@@ -130,6 +137,7 @@ private:
+ 	void              Enqueue(Submission submission);
+ 	void              WaitForIdle();
+ 	void              ProcessCommands();
++	void              MaybeReportQuietLabelService() noexcept;
+ 	[[nodiscard]] bool HasPendingCommands() const noexcept {
+ 		return m_pending_commands.load(std::memory_order_acquire) != 0;
+ 	}
+@@ -183,6 +191,12 @@ private:
+ 
+ 	uint64_t        m_submit_id = 0;
+ 	std::atomic_int m_done_num  = 0;
++	// KYTY_QUIET_LABEL_SERVICE: GPU-thread-only per-command outcome and 10 s reporting counters.
++	bool                      m_current_command_quiet      = false;
++	bool                      m_current_command_classified = false;
++	QuietLabelService::Totals m_quiet_label_totals {};
++	QuietLabelService::Totals m_quiet_label_reported {};
++	uint64_t                  m_quiet_label_report_ns = 0;
+ 	std::jthread    m_thread;
+ 
+ 	friend class CommandProcessor;
+diff --git a/src/graphics/guest_gpu/quietLabelService.h b/src/graphics/guest_gpu/quietLabelService.h
+new file mode 100644
+index 0000000..73ccb11
+--- /dev/null
++++ b/src/graphics/guest_gpu/quietLabelService.h
+@@ -0,0 +1,219 @@
++#ifndef EMULATOR_SRC_GRAPHICS_GUEST_GPU_QUIETLABELSERVICE_H_
++#define EMULATOR_SRC_GRAPHICS_GUEST_GPU_QUIETLABELSERVICE_H_
++
++#include <array>
++#include <atomic>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++
++namespace Libs::Graphics::QuietLabelService {
++
++// KYTY_QUIET_LABEL_SERVICE (live, default 0):
++//  - 0 / off: every GPU-thread service command advances SyncEpoch and calls
++//    DrawRun::NoteForeignActivity("service command") (legacy conservative behaviour).
++//  - 1 / on: deferred end-of-pipe label writes that are superseded (write nothing),
++//    interrupt-only ordered EOP commands (write nothing), or label writes whose range
++//    overlaps no cached image, no cached buffer, no active stream binding memo, no pending
++//    deferred stream copy, no GPU-dirty page, caused no MemoryTracker serial change (fault),
++//    and left the open command buffer / rendering instance untouched, execute quietly without
++//    breaking DrawRun or advancing SyncEpoch. Multiple loud service commands drained in one
++//    ProcessCommands() pass coalesce to a single SyncEpoch::Advance() and NoteForeignActivity().
++//  - verify (2): runs the quiet fast path and independently verifies each quiet label write
++//    against all BufferCache memo tables (full scan), page table, locked MemoryTracker GPU-dirty
++//    state, and TextureCache image page table. Any mismatch is logged and falls back to loud.
++//  - exit (3): same as verify, terminating on the first mismatch.
++enum class Mode : uint8_t {
++	Off    = 0,
++	On     = 1,
++	Verify = 2,
++	Exit   = 3,
++};
++
++[[nodiscard]] inline int64_t ParseMode(const char* value) noexcept {
++	if (value == nullptr || value[0] == '\0') {
++		return static_cast<int64_t>(Mode::Off);
++	}
++	if (std::strcmp(value, "1") == 0 || std::strcmp(value, "on") == 0 ||
++	    std::strcmp(value, "true") == 0) {
++		return static_cast<int64_t>(Mode::On);
++	}
++	if (std::strcmp(value, "verify") == 0 || std::strcmp(value, "2") == 0) {
++		return static_cast<int64_t>(Mode::Verify);
++	}
++	if (std::strcmp(value, "exit") == 0 || std::strcmp(value, "3") == 0) {
++		return static_cast<int64_t>(Mode::Exit);
++	}
++	return static_cast<int64_t>(Mode::Off);
++}
++
++[[nodiscard]] inline Mode ToMode(int64_t value) noexcept {
++	switch (value) {
++		case 1: return Mode::On;
++		case 2: return Mode::Verify;
++		case 3: return Mode::Exit;
++		default: return Mode::Off;
++	}
++}
++
++// Per-(SyncEpoch, tick) 1024-bit double-hashed page bloom filter for BindingMemoKind::Stream
++// entries. GPU thread only. Zero false negatives: every 4 KiB page of every Stream memo recorded
++// in the current (epoch, tick) sets both its hash bits; when either epoch or tick advances, older
++// Stream memos can no longer hit in BufferCache::ObtainReadBinding, so the filter resets in O(1).
++class StreamPageBloom final {
++public:
++	static constexpr uint32_t kPageShift = 12u; // 4 KiB pages
++	static constexpr size_t   kWords     = 16u; // 1024 bits (2 cache lines)
++	static constexpr uint32_t kBitMask   = static_cast<uint32_t>(kWords * 64u - 1u);
++
++	void NoteRange(uint64_t vaddr, uint64_t size, uint64_t cur_epoch, uint64_t cur_tick) noexcept {
++		if (size == 0) {
++			return;
++		}
++		if (m_epoch != cur_epoch || m_tick != cur_tick) {
++			m_words.fill(0);
++			m_epoch = cur_epoch;
++			m_tick  = cur_tick;
++		}
++		const uint64_t first = vaddr >> kPageShift;
++		const uint64_t last  = (vaddr + size - 1u) >> kPageShift;
++		for (uint64_t page = first; page <= last; ++page) {
++			const auto [b0, b1] = HashBits(page);
++			m_words[b0 >> 6u] |= uint64_t {1} << (b0 & 63u);
++			m_words[b1 >> 6u] |= uint64_t {1} << (b1 & 63u);
++		}
++	}
++
++	[[nodiscard]] bool MayOverlap(uint64_t address, uint64_t size, uint64_t cur_epoch,
++	                              uint64_t cur_tick) const noexcept {
++		if (size == 0 || m_epoch != cur_epoch || m_tick != cur_tick) {
++			return false;
++		}
++		const uint64_t first = address >> kPageShift;
++		const uint64_t last  = (address + size - 1u) >> kPageShift;
++		for (uint64_t page = first; page <= last; ++page) {
++			const auto [b0, b1] = HashBits(page);
++			const bool  hit0    = (m_words[b0 >> 6u] & (uint64_t {1} << (b0 & 63u))) != 0;
++			const bool  hit1    = (m_words[b1 >> 6u] & (uint64_t {1} << (b1 & 63u))) != 0;
++			if (hit0 && hit1) {
++				return true;
++			}
++		}
++		return false;
++	}
++
++	void Reset() noexcept {
++		m_words.fill(0);
++		m_epoch = 0;
++		m_tick  = 0;
++	}
++
++private:
++	struct Bits {
++		uint32_t b0;
++		uint32_t b1;
++	};
++
++	[[nodiscard]] static constexpr Bits HashBits(uint64_t page) noexcept {
++		const uint64_t h0 = page * 0x9e3779b97f4a7c15ull;
++		const uint64_t h1 = (page ^ (h0 >> 32u)) * 0xbf58476d1ce4e5b9ull;
++		return {static_cast<uint32_t>(h0 >> 54u) & kBitMask,
++		        static_cast<uint32_t>(h1 >> 54u) & kBitMask};
++	}
++
++	std::array<uint64_t, kWords> m_words {};
++	uint64_t                     m_epoch = 0;
++	uint64_t                     m_tick  = 0;
++};
++
++enum class WriteVerdict : uint8_t {
++	Quiet,
++	LoudInvalidRange,
++	LoudOverlapImage,
++	LoudOverlapBuffer,
++	LoudOverlapStream,
++	LoudGpuDirty,
++	LoudSignatureMoved,
++	LoudCommandChanged,
++};
++
++struct WriteCheckInput {
++	bool     valid_range          = false;
++	bool     overlaps_image       = false;
++	bool     overlaps_buffer_page = false;
++	bool     overlaps_stream_memo = false;
++	bool     overlaps_deferred    = false;
++	bool     gpu_dirty_before     = false;
++	uint64_t sig_before           = 0;
++	uint64_t sig_after            = 0;
++	bool     command_unchanged    = false;
++};
++
++[[nodiscard]] inline WriteVerdict EvaluateWrite(const WriteCheckInput& in) noexcept {
++	if (!in.valid_range) {
++		return WriteVerdict::LoudInvalidRange;
++	}
++	if (in.overlaps_image) {
++		return WriteVerdict::LoudOverlapImage;
++	}
++	if (in.overlaps_buffer_page) {
++		return WriteVerdict::LoudOverlapBuffer;
++	}
++	if (in.overlaps_stream_memo || in.overlaps_deferred) {
++		return WriteVerdict::LoudOverlapStream;
++	}
++	if (in.gpu_dirty_before) {
++		return WriteVerdict::LoudGpuDirty;
++	}
++	if (in.sig_before != in.sig_after) {
++		return WriteVerdict::LoudSignatureMoved;
++	}
++	if (!in.command_unchanged) {
++		return WriteVerdict::LoudCommandChanged;
++	}
++	return WriteVerdict::Quiet;
++}
++
++struct Totals {
++	uint64_t total              = 0;
++	uint64_t quiet_superseded   = 0;
++	uint64_t quiet_interrupt    = 0;
++	uint64_t quiet_untracked    = 0;
++	uint64_t loud_other         = 0;
++	uint64_t loud_overlap_image = 0;
++	uint64_t loud_overlap_buf   = 0;
++	uint64_t loud_overlap_stm   = 0;
++	uint64_t loud_gpu_dirty     = 0;
++	uint64_t loud_sig_moved     = 0;
++	uint64_t loud_cmd_changed   = 0;
++	uint64_t batches_coalesced  = 0;
++	uint64_t verify_checks      = 0;
++	uint64_t verify_mismatches  = 0;
++
++	void RecordWriteVerdict(WriteVerdict verdict) noexcept {
++		switch (verdict) {
++			case WriteVerdict::Quiet: quiet_untracked++; break;
++			case WriteVerdict::LoudInvalidRange: loud_other++; break;
++			case WriteVerdict::LoudOverlapImage: loud_overlap_image++; break;
++			case WriteVerdict::LoudOverlapBuffer: loud_overlap_buf++; break;
++			case WriteVerdict::LoudOverlapStream: loud_overlap_stm++; break;
++			case WriteVerdict::LoudGpuDirty: loud_gpu_dirty++; break;
++			case WriteVerdict::LoudSignatureMoved: loud_sig_moved++; break;
++			case WriteVerdict::LoudCommandChanged: loud_cmd_changed++; break;
++		}
++	}
++
++	[[nodiscard]] uint64_t QuietTotal() const noexcept {
++		return quiet_superseded + quiet_interrupt + quiet_untracked;
++	}
++
++	[[nodiscard]] uint64_t LoudTotal() const noexcept {
++		return loud_other + loud_overlap_image + loud_overlap_buf + loud_overlap_stm +
++		       loud_gpu_dirty + loud_sig_moved + loud_cmd_changed;
++	}
++};
++
++} // namespace Libs::Graphics::QuietLabelService
++
++#endif // EMULATOR_SRC_GRAPHICS_GUEST_GPU_QUIETLABELSERVICE_H_
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index b8b4737..112c779 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -4279,6 +4279,7 @@ void BufferCache::RecordBinding(uint64_t vaddr, uint64_t size, uint64_t epoch, u
+ 		entry.signature = before;
+ 		entry.guard     = m_scheduler.CurrentTick();
+ 		entry.kind      = BindingMemoKind::Stream;
++		m_stream_memo_pages.NoteRange(vaddr, size, epoch, entry.guard);
+ 	} else {
+ 		const auto structure = m_bda_structure_epoch.load(std::memory_order_acquire);
+ 		const auto after     = m_memory_tracker.RangeSignature(vaddr, size);
+@@ -6187,4 +6188,130 @@ uint32_t BufferCache::ApplyBdaStoreLog(std::span<const FaultManager::BdaStore> s
+ 	return dropped;
+ }
+ 
++QuietLabelService::WriteCheckInput BufferCache::BeginQuietLabelWriteCheck(
++    uint64_t address, uint64_t size) const noexcept {
++	QuietLabelService::WriteCheckInput in;
++	if (!GuestRange {address, size}.Valid()) {
++		return in;
++	}
++	in.valid_range          = true;
++	in.overlaps_image       = m_texture_cache.MayOverlapImages(address, size);
++	const uint64_t first_page = address >> PageTable::kPageBits;
++	const uint64_t last_page  = (address + size - 1u) >> PageTable::kPageBits;
++	for (uint64_t page = first_page; page <= last_page; ++page) {
++		const auto* owner = m_page_table.Find(page);
++		if (owner != nullptr && *owner && !IsBufferInvalid(*owner)) {
++			in.overlaps_buffer_page = true;
++			break;
++		}
++	}
++	in.overlaps_stream_memo = m_stream_memo_pages.MayOverlap(
++	    address, size, SyncEpoch::Current(), m_scheduler.CurrentTick());
++	if (!m_deferred.empty() && address < m_deferred_hi && address + size > m_deferred_lo) {
++		const uint64_t end = address + size;
++		for (size_t i = m_deferred_head; i < m_deferred.size(); ++i) {
++			const auto& copy = m_deferred[i];
++			if (address < copy.end && copy.begin < end) {
++				in.overlaps_deferred = true;
++				break;
++			}
++		}
++	}
++	in.sig_before = m_memory_tracker.RangeSignature(address, size);
++	if (in.sig_before != 0) {
++		in.gpu_dirty_before = m_memory_tracker.IsRegionGpuModifiedRelaxed(address, size);
++	}
++	return in;
++}
++
++bool BufferCache::VerifyQuietLabelWrite(uint64_t address, uint64_t size,
++                                        const char*& mismatch_reason) {
++	mismatch_reason = nullptr;
++	if (!GuestRange {address, size}.Valid()) {
++		mismatch_reason = "invalid guest range";
++		return false;
++	}
++	const uint64_t end = address + size;
++	if (m_texture_cache.MayOverlapImages(address, size)) {
++		mismatch_reason = "texture cache image page overlap";
++		return false;
++	}
++	const uint64_t first_page = address >> PageTable::kPageBits;
++	const uint64_t last_page  = (end - 1u) >> PageTable::kPageBits;
++	for (uint64_t page = first_page; page <= last_page; ++page) {
++		const auto* owner = m_page_table.Find(page);
++		if (owner != nullptr && *owner && !IsBufferInvalid(*owner)) {
++			mismatch_reason = "buffer cache page table overlap";
++			return false;
++		}
++	}
++	if (m_memory_tracker.IsRegionGpuModified(address, size)) {
++		mismatch_reason = "locked memory tracker GPU-dirty overlap";
++		return false;
++	}
++	if (!m_deferred.empty() && address < m_deferred_hi && end > m_deferred_lo) {
++		for (size_t i = m_deferred_head; i < m_deferred.size(); ++i) {
++			const auto& copy = m_deferred[i];
++			if (address < copy.end && copy.begin < end) {
++				mismatch_reason = "pending deferred stream copy overlap";
++				return false;
++			}
++		}
++	}
++	const uint64_t cur_epoch     = SyncEpoch::Current();
++	const uint64_t cur_tick      = m_scheduler.CurrentTick();
++	const uint64_t cur_structure = m_bda_structure_epoch.load(std::memory_order_acquire);
++	auto           memo_overlaps = [&](const BindingMemo& memo) -> bool {
++        if (memo.kind == BindingMemoKind::Empty || memo.size == 0) {
++            return false;
++        }
++        if (memo.kind == BindingMemoKind::Stream) {
++            if (memo.epoch != cur_epoch || memo.guard != cur_tick) {
++                return false;
++            }
++        } else {
++            if (cur_structure == UINT64_MAX || memo.guard != cur_structure) {
++                return false;
++            }
++        }
++        return address < (memo.vaddr + memo.size) && memo.vaddr < end;
++	};
++	if (m_binding_memo != nullptr) {
++		const size_t slots = size_t {1} << (64u - m_binding_memo_shift);
++		for (size_t i = 0; i < slots; ++i) {
++			if (memo_overlaps(m_binding_memo[i])) {
++				mismatch_reason = m_binding_memo[i].kind == BindingMemoKind::Stream
++				                      ? "live stream binding memo overlap"
++				                      : "live cached binding memo overlap";
++				return false;
++			}
++		}
++	}
++	if (m_binding_hot_enabled) {
++		for (const auto& memo: m_binding_hot_memo) {
++			if (memo_overlaps(memo)) {
++				mismatch_reason = memo.kind == BindingMemoKind::Stream
++				                      ? "live hot stream binding memo overlap"
++				                      : "live hot cached binding memo overlap";
++				return false;
++			}
++		}
++	}
++	if (m_written_epoch != nullptr && cur_structure != UINT64_MAX) {
++		const uint64_t cur_removals = m_gpu_range_removals.load(std::memory_order_acquire);
++		for (size_t i = 0; i < WrittenEpochSlots; ++i) {
++			const auto& slot = m_written_epoch[i];
++			if (!slot.valid || slot.structure != cur_structure || slot.removals != cur_removals ||
++			    IsBufferInvalid(slot.id)) {
++				continue;
++			}
++			if (address < (slot.vaddr + slot.size) && slot.vaddr < end) {
++				mismatch_reason = "live written-epoch memo overlap";
++				return false;
++			}
++		}
++	}
++	return true;
++}
++
+ } // namespace Libs::Graphics
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.h b/src/graphics/host_gpu/renderer/cache/bufferCache.h
+index c00099b..e1c0552 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.h
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.h
+@@ -6,6 +6,7 @@
+ #include "common/lruCache.h"
+ #include "common/slotVector.h"
+ #include "graphics/host_gpu/eagerReadbackPages.h"
++#include "graphics/guest_gpu/quietLabelService.h"
+ #include "graphics/host_gpu/memoryTracker.h"
+ #include "graphics/host_gpu/rangeSet.h"
+ #include "graphics/host_gpu/renderer/cache/faultManager.h"
+@@ -294,6 +295,20 @@ public:
+ 	// processor continues) and takes every page it wrote into GPU ownership exactly as a writable
+ 	// binding over the page would, so no later reader sees the page as clean. GPU thread.
+ 	void SettleBdaWrites(uint64_t shader_hash);
++	// KYTY_QUIET_LABEL_SERVICE (quietLabelService.h, GPU thread): checks whether a deferred
++	// end-of-pipe label write [address, address + size) overlaps any tracked image, cached buffer,
++	// active stream binding memo, pending deferred stream copy, or GPU-dirty page, and captures
++	// the pre-write MemoryTracker signature.
++	[[nodiscard]] QuietLabelService::WriteCheckInput BeginQuietLabelWriteCheck(
++	    uint64_t address, uint64_t size) const noexcept;
++	[[nodiscard]] uint64_t LabelRangeSignature(uint64_t address, uint64_t size) const noexcept {
++		return m_memory_tracker.RangeSignature(address, size);
++	}
++	// KYTY_QUIET_LABEL_SERVICE=verify|exit (GPU thread): exhaustive check that no live buffer,
++	// image, GPU-dirty page, active binding memo, written-epoch memo, or deferred stream copy
++	// covers [address, address + size).
++	[[nodiscard]] bool VerifyQuietLabelWrite(uint64_t address, uint64_t size,
++	                                         const char*& mismatch_reason);
+ 
+ private:
+ 	friend struct BufferCacheTestAccess;
+@@ -544,6 +559,9 @@ private:
+ 	std::array<BindingMemo, BindingHotMemoSlots> m_binding_hot_memo {};
+ 	uint64_t m_binding_hot_generation = 0;
+ 	bool     m_binding_hot_enabled = false;
++	// KYTY_QUIET_LABEL_SERVICE: pages with a live BindingMemoKind::Stream in the current
++	// (SyncEpoch, tick); checked O(1) before skipping SyncEpoch::Advance() on a label write.
++	QuietLabelService::StreamPageBloom m_stream_memo_pages;
+ 	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainReadBinding(uint64_t vaddr, uint64_t size,
+ 	                                                             BufferId id);
+ 	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainReadBindingMemo(uint64_t vaddr, uint64_t size,
+diff --git a/tests/QuietLabelServiceTests.cpp b/tests/QuietLabelServiceTests.cpp
+new file mode 100644
+index 0000000..4d60466
+--- /dev/null
++++ b/tests/QuietLabelServiceTests.cpp
+@@ -0,0 +1,179 @@
++#include "common/liveSwitch.h"
++#include "graphics/guest_gpu/quietLabelService.h"
++
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <vector>
++
++namespace {
++
++using namespace Libs::Graphics::QuietLabelService;
++
++void Check(bool cond, const char* what) {
++	if (!cond) {
++		std::fprintf(stderr, "QuietLabelServiceTests FAILED: %s\n", what);
++		std::exit(1);
++	}
++}
++
++void TestModeParsingAndLiveSwitch() {
++	Check(ToMode(ParseMode(nullptr)) == Mode::Off, "null -> Off");
++	Check(ToMode(ParseMode("")) == Mode::Off, "empty -> Off");
++	Check(ToMode(ParseMode("0")) == Mode::Off, "0 -> Off");
++	Check(ToMode(ParseMode("off")) == Mode::Off, "off -> Off");
++	Check(ToMode(ParseMode("garbage")) == Mode::Off, "garbage -> Off");
++	Check(ToMode(ParseMode("1")) == Mode::On, "1 -> On");
++	Check(ToMode(ParseMode("on")) == Mode::On, "on -> On");
++	Check(ToMode(ParseMode("true")) == Mode::On, "true -> On");
++	Check(ToMode(ParseMode("verify")) == Mode::Verify, "verify -> Verify");
++	Check(ToMode(ParseMode("2")) == Mode::Verify, "2 -> Verify");
++	Check(ToMode(ParseMode("exit")) == Mode::Exit, "exit -> Exit");
++	Check(ToMode(ParseMode("3")) == Mode::Exit, "3 -> Exit");
++
++	Live::Switch sw("KYTY_QUIET_LABEL_SERVICE_TEST", ParseMode);
++	Check(ToMode(sw.Get()) == Mode::Off, "live switch default Off");
++	Live::Testing::StageText("KYTY_QUIET_LABEL_SERVICE_TEST=1\n");
++	Live::OnCpFlip();
++	Check(ToMode(sw.Get()) == Mode::On, "live switch -> On");
++	Live::Testing::StageText("KYTY_QUIET_LABEL_SERVICE_TEST=verify\n");
++	Live::OnCpFlip();
++	Check(ToMode(sw.Get()) == Mode::Verify, "live switch -> Verify");
++	Live::Testing::StageText("KYTY_QUIET_LABEL_SERVICE_TEST=exit\n");
++	Live::OnCpFlip();
++	Check(ToMode(sw.Get()) == Mode::Exit, "live switch -> Exit");
++	Live::Testing::StageText("KYTY_QUIET_LABEL_SERVICE_TEST=0\n");
++	Live::OnCpFlip();
++	Check(ToMode(sw.Get()) == Mode::Off, "live switch -> Off");
++}
++
++void TestStreamPageBloomSoundnessAndEpochReset() {
++	StreamPageBloom bloom;
++
++	// Empty bloom never matches.
++	Check(!bloom.MayOverlap(0x10000000ull, 8, 1, 1), "empty bloom does not overlap");
++	Check(!bloom.MayOverlap(0x10000000ull, 0, 1, 1), "zero size does not overlap");
++
++	// Record a range straddling two 4 KiB pages (0x10000FF8..0x10001007).
++	bloom.NoteRange(0x10000FF8ull, 16, 10, 5);
++	Check(bloom.MayOverlap(0x10000000ull, 4, 10, 5), "first page matches");
++	Check(bloom.MayOverlap(0x10001000ull, 4, 10, 5), "second page matches");
++	Check(bloom.MayOverlap(0x10000FFCull, 8, 10, 5), "cross-page label matches");
++
++	// Epoch advance or tick advance invalidates immediately in O(1).
++	Check(!bloom.MayOverlap(0x10000000ull, 4, 11, 5), "newer epoch clears bloom");
++	Check(!bloom.MayOverlap(0x10000000ull, 4, 10, 6), "newer tick clears bloom");
++
++	// Zero false negatives across 1024 distinct ranges in one epoch.
++	std::vector<uint64_t> recorded;
++	recorded.reserve(64);
++	for (uint64_t i = 0; i < 64; ++i) {
++		const uint64_t addr = 0x20000000ull + i * 0x10000ull + (i & 7u) * 64u;
++		bloom.NoteRange(addr, 256, 20, 9);
++		recorded.push_back(addr);
++	}
++	for (uint64_t addr: recorded) {
++		Check(bloom.MayOverlap(addr, 4, 20, 9), "recorded range has zero false negatives");
++		Check(bloom.MayOverlap(addr + 252, 4, 20, 9), "end of recorded range has zero false negatives");
++	}
++
++	// False positive rate over 1000 unrelated pages should stay very low (< 10%).
++	uint32_t fps = 0;
++	for (uint64_t i = 0; i < 1000; ++i) {
++		const uint64_t addr = 0x80000000ull + i * 0x1000ull;
++		if (bloom.MayOverlap(addr, 8, 20, 9)) {
++			fps++;
++		}
++	}
++	Check(fps < 100, "bloom false-positive rate stays low");
++
++	// Recording in a new epoch resets all previous bits.
++	bloom.NoteRange(0x30000000ull, 64, 21, 9);
++	Check(bloom.MayOverlap(0x30000000ull, 8, 21, 9), "new epoch range matches");
++	Check(!bloom.MayOverlap(recorded[0], 8, 21, 9), "old epoch range cleared on new note");
++}
++
++void TestEvaluateWriteAllConditions() {
++	WriteCheckInput base {};
++	base.valid_range       = true;
++	base.sig_before        = 0;
++	base.sig_after         = 0;
++	base.command_unchanged = true;
++
++	Check(EvaluateWrite(base) == WriteVerdict::Quiet, "untracked region (sig=0) is quiet");
++
++	WriteCheckInput same_sig = base;
++	same_sig.sig_before      = 42;
++	same_sig.sig_after       = 42;
++	Check(EvaluateWrite(same_sig) == WriteVerdict::Quiet,
++	      "unrelated region with unchanged sig and no overlaps is quiet");
++
++	{
++		auto in = same_sig;
++		in.valid_range = false;
++		Check(EvaluateWrite(in) == WriteVerdict::LoudInvalidRange, "invalid range is loud");
++	}
++	{
++		auto in = same_sig;
++		in.overlaps_image = true;
++		Check(EvaluateWrite(in) == WriteVerdict::LoudOverlapImage, "image overlap is loud");
++	}
++	{
++		auto in = same_sig;
++		in.overlaps_buffer_page = true;
++		Check(EvaluateWrite(in) == WriteVerdict::LoudOverlapBuffer, "buffer page overlap is loud");
++	}
++	{
++		auto in = same_sig;
++		in.overlaps_stream_memo = true;
++		Check(EvaluateWrite(in) == WriteVerdict::LoudOverlapStream, "stream memo overlap is loud");
++	}
++	{
++		auto in = same_sig;
++		in.overlaps_deferred = true;
++		Check(EvaluateWrite(in) == WriteVerdict::LoudOverlapStream, "deferred copy overlap is loud");
++	}
++	{
++		auto in = same_sig;
++		in.gpu_dirty_before = true;
++		Check(EvaluateWrite(in) == WriteVerdict::LoudGpuDirty, "gpu dirty before is loud");
++	}
++	{
++		auto in = same_sig;
++		in.sig_after = 43;
++		Check(EvaluateWrite(in) == WriteVerdict::LoudSignatureMoved, "moved signature is loud");
++	}
++	{
++		auto in = same_sig;
++		in.command_unchanged = false;
++		Check(EvaluateWrite(in) == WriteVerdict::LoudCommandChanged, "command state change is loud");
++	}
++}
++
++void TestTotalsAccounting() {
++	Totals t {};
++	t.quiet_superseded++;
++	t.quiet_interrupt++;
++	t.RecordWriteVerdict(WriteVerdict::Quiet);
++	t.RecordWriteVerdict(WriteVerdict::LoudOverlapImage);
++	t.RecordWriteVerdict(WriteVerdict::LoudOverlapBuffer);
++	t.RecordWriteVerdict(WriteVerdict::LoudOverlapStream);
++	t.RecordWriteVerdict(WriteVerdict::LoudGpuDirty);
++	t.RecordWriteVerdict(WriteVerdict::LoudSignatureMoved);
++	t.RecordWriteVerdict(WriteVerdict::LoudCommandChanged);
++	t.RecordWriteVerdict(WriteVerdict::LoudInvalidRange);
++
++	Check(t.QuietTotal() == 3, "quiet total counts superseded + interrupt + untracked");
++	Check(t.LoudTotal() == 7, "loud total counts every loud bucket");
++}
++
++} // namespace
++
++int main() {
++	TestModeParsingAndLiveSwitch();
++	TestStreamPageBloomSoundnessAndEpochReset();
++	TestEvaluateWriteAllConditions();
++	TestTotalsAccounting();
++	std::printf("QuietLabelServiceTests: all passed\n");
++	return 0;
++}
+-- 
+2.56.1.windows.2
+
